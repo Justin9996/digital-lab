@@ -1,0 +1,371 @@
+module text_terminal(
+    input  wire       clk,
+    input  wire       rstn,          // 低有效
+
+    // 来自键盘的终端事件
+    input  wire       char_valid,
+    input  wire [7:0] char_ascii,
+    input  wire       enter,
+    input  wire       backspace,
+    input  wire       arrow_up,
+    input  wire       arrow_down,
+    input  wire       arrow_left,
+    input  wire       arrow_right,
+
+    // 给 VGA 的读接口：行列 -> 字符
+    input  wire [4:0] rd_row,   // 0..29
+    input  wire [6:0] rd_col,   // 0..69
+    output reg  [7:0] rd_char,
+
+    // 光标状态
+    output reg  [4:0] cursor_row,
+    output reg  [6:0] cursor_col,
+    output reg        cursor_vis
+);
+    localparam integer COLS       = 70;
+    localparam integer ROWS       = 30;
+    localparam [6:0]  PROMPT_COL  = 7'd2;    // "> " 后的位置
+
+    reg [7:0] text_buf [0:ROWS-1][0:COLS-1];
+
+    // 光标闪烁
+    reg [23:0] blink_cnt;
+
+    // 简单“时间”：自复位以来 HH:MM:SS（假设 clk=100MHz）
+    reg [26:0] sec_div;
+    reg [5:0]  t_sec, t_min, t_hour;
+
+    // 命令/输出缓冲（仅在 enter 时用）
+    reg [7:0] cmd_buf [0:63];
+    reg [7:0] out_buf [0:63];
+    integer cmd_len, out_len;
+
+    integer r, c;
+    integer j, k;
+    integer last_col, start_col, end_col;
+    integer min_col, prev_min_col;
+    reg [7:0] first_char, prev_first;
+
+    // 光标闪烁
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            blink_cnt  <= 24'd0;
+            cursor_vis <= 1'b0;
+        end else begin
+            blink_cnt <= blink_cnt + 1;
+            if (blink_cnt == 24'd0)
+                cursor_vis <= ~cursor_vis;
+        end
+    end
+
+    // 时间计数（100MHz -> 1s）
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            sec_div <= 27'd0;
+            t_sec   <= 6'd0;
+            t_min   <= 6'd0;
+            t_hour  <= 6'd0;
+        end else begin
+            if (sec_div == 27'd99999999) begin
+                sec_div <= 27'd0;
+                if (t_sec == 6'd59) begin
+                    t_sec <= 6'd0;
+                    if (t_min == 6'd59) begin
+                        t_min <= 6'd0;
+                        if (t_hour == 6'd23) t_hour <= 6'd0;
+                        else t_hour <= t_hour + 6'd1;
+                    end else t_min <= t_min + 6'd1;
+                end else t_sec <= t_sec + 6'd1;
+            end else begin
+                sec_div <= sec_div + 27'd1;
+            end
+        end
+    end
+
+    // 文本缓冲和光标更新
+    always @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            for (r = 0; r < ROWS; r = r + 1)
+                for (c = 0; c < COLS; c = c + 1)
+                    text_buf[r][c] <= 8'h20;
+
+            cursor_row     <= 5'd0;
+            cursor_col     <= PROMPT_COL;
+            text_buf[0][0] <= ">";
+            text_buf[0][1] <= " ";
+        end else begin
+            // 当前行最左可编辑列
+            first_char = text_buf[cursor_row][0];
+            if (first_char == ">") min_col = PROMPT_COL;
+            else                   min_col = 0;
+
+            // 方向键
+            if (arrow_left) begin
+                if (cursor_col > min_col) begin
+                    cursor_col <= cursor_col - 1;
+                end else if (cursor_col == min_col && cursor_row > 0) begin
+                    prev_first = text_buf[cursor_row-1][0];
+                    prev_min_col = (prev_first == ">") ? PROMPT_COL : 0;
+
+                    last_col = prev_min_col;
+                    for (j = 0; j < COLS; j = j + 1)
+                        if (j >= prev_min_col && text_buf[cursor_row-1][j] != 8'h20)
+                            last_col = j;
+
+                    cursor_row <= cursor_row - 1;
+                    cursor_col <= (last_col < COLS - 1) ? (last_col + 1) : (COLS - 1);
+                end
+            end
+
+            if (arrow_right) begin
+                if (cursor_col < COLS - 1)
+                    cursor_col <= cursor_col + 1;
+            end
+
+            if (arrow_up && cursor_row > 0)
+                cursor_row <= cursor_row - 1;
+
+            if (arrow_down && cursor_row < ROWS - 1)
+                cursor_row <= cursor_row + 1;
+
+            // =========================
+            // 回车：命令解析 + 输出
+            // =========================
+            if (enter) begin
+                // 1) 找到命令范围：去掉前导空格/尾随空格
+                end_col = min_col - 1;
+                for (j = min_col; j < COLS; j = j + 1)
+                    if (text_buf[cursor_row][j] != 8'h20)
+                        end_col = j;
+
+                start_col = min_col;
+                if (end_col >= min_col) begin
+                    for (j = min_col; j <= end_col; j = j + 1)
+                        if (text_buf[cursor_row][j] != 8'h20) begin
+                            start_col = j;
+                            j = end_col + 1; // break
+                        end
+                end
+
+                if (end_col < min_col || start_col > end_col) begin
+                    cmd_len = 0;
+                end else begin
+                    cmd_len = end_col - start_col + 1;
+                    if (cmd_len > 64) cmd_len = 64;
+                    for (j = 0; j < cmd_len; j = j + 1)
+                        cmd_buf[j] = text_buf[cursor_row][start_col + j];
+                end
+
+                // 2) 生成输出 out_buf/out_len
+                out_len = 0;
+
+                if (cmd_len == 5 &&
+                    cmd_buf[0] == "h" && cmd_buf[1] == "e" &&
+                    cmd_buf[2] == "l" && cmd_buf[3] == "l" &&
+                    cmd_buf[4] == "o") begin
+                    out_buf[0]="H"; out_buf[1]="e"; out_buf[2]="l"; out_buf[3]="l"; out_buf[4]="o";
+                    out_buf[5]="W"; out_buf[6]="o"; out_buf[7]="r"; out_buf[8]="l"; out_buf[9]="d"; out_buf[10]="!";
+                    out_len = 11;
+                end
+                else if (cmd_len == 4 &&
+                    cmd_buf[0] == "t" && cmd_buf[1] == "i" &&
+                    cmd_buf[2] == "m" && cmd_buf[3] == "e") begin
+                    // HH:MM:SS（用除10得到十位/个位）
+                    out_buf[0] = "0" + (t_hour / 10);
+                    out_buf[1] = "0" + (t_hour % 10);
+                    out_buf[2] = ":";
+                    out_buf[3] = "0" + (t_min / 10);
+                    out_buf[4] = "0" + (t_min % 10);
+                    out_buf[5] = ":";
+                    out_buf[6] = "0" + (t_sec / 10);
+                    out_buf[7] = "0" + (t_sec % 10);
+                    out_len = 8;
+                end
+                else if (cmd_len >= 4 &&
+                    cmd_buf[0] == "f" && cmd_buf[1] == "i" && cmd_buf[2] == "b") begin
+                    integer n;
+                    integer ok;
+                    reg [31:0] a, b, t;
+                    reg [31:0] val;
+                    reg [7:0]  tmpd [0:9];
+                    integer nd, ii;
+
+                    n  = 0;
+                    ok = 1;
+                    for (k = 3; k < cmd_len; k = k + 1) begin
+                        if (cmd_buf[k] >= "0" && cmd_buf[k] <= "9")
+                            n = n * 10 + (cmd_buf[k] - "0");
+                        else
+                            ok = 0;
+                    end
+
+                    if (!ok) begin
+                        out_len = 0; // 走 unknown
+                    end else if (n > 46) begin
+                        out_buf[0]="O"; out_buf[1]="v"; out_buf[2]="e"; out_buf[3]="r";
+                        out_buf[4]="f"; out_buf[5]="l"; out_buf[6]="o"; out_buf[7]="w";
+                        out_len = 8;
+                    end else begin
+                        // fib(n)
+                        a = 0; b = 1;
+                        for (ii = 0; ii < n; ii = ii + 1) begin
+                            t = a + b;
+                            a = b;
+                            b = t;
+                        end
+
+                        // a -> 十进制字符串
+                        val = a;
+                        nd = 0;
+                        for (ii = 0; ii < 10; ii = ii + 1) begin
+                            if (val != 0) begin
+                                tmpd[nd] = "0" + (val % 10);
+                                val = val / 10;
+                                nd = nd + 1;
+                            end
+                        end
+                        if (nd == 0) begin
+                            out_buf[0] = "0";
+                            out_len = 1;
+                        end else begin
+                            for (ii = 0; ii < nd; ii = ii + 1)
+                                out_buf[ii] = tmpd[nd - 1 - ii];
+                            out_len = nd;
+                        end
+                    end
+                end
+
+                // 未知命令（非空才报 Unknown）
+                if (cmd_len != 0 && out_len == 0) begin
+                    out_buf[0]="U"; out_buf[1]="n"; out_buf[2]="k"; out_buf[3]="n"; out_buf[4]="o"; out_buf[5]="w"; out_buf[6]="n";
+                    out_buf[7]="C"; out_buf[8]="o"; out_buf[9]="m"; out_buf[10]="m"; out_buf[11]="a"; out_buf[12]="n"; out_buf[13]="d"; out_buf[14]=".";
+                    out_len = 15;
+                end
+
+                // 3) 输出到屏幕：
+                //    空命令：只输出新提示符（一行）
+                //    非空：输出结果行 + 新提示符（两行），必要时滚屏“腾出两行”
+                if (cmd_len == 0) begin
+                    // 原逻辑：换到下一行并写 prompt（必要时滚屏）
+                    if (cursor_row == ROWS - 1) begin
+                        for (r = 0; r < ROWS-1; r = r + 1)
+                            for (c = 0; c < COLS; c = c + 1)
+                                text_buf[r][c] <= text_buf[r+1][c];
+                        for (c = 0; c < COLS; c = c + 1)
+                            text_buf[ROWS-1][c] <= 8'h20;
+
+                        cursor_row <= ROWS - 1;
+                        text_buf[ROWS-1][0] <= ">";
+                        text_buf[ROWS-1][1] <= " ";
+                    end else begin
+                        cursor_row <= cursor_row + 1;
+                        for (c = 0; c < COLS; c = c + 1)
+                            text_buf[cursor_row+1][c] <= 8'h20;
+                        text_buf[cursor_row+1][0] <= ">";
+                        text_buf[cursor_row+1][1] <= " ";
+                    end
+                    cursor_col <= PROMPT_COL;
+                end else begin
+                    integer scroll_n;
+                    integer row0, row_res, row_pmt;
+
+                    // 需要两行：结果行 + prompt 行
+                    // 为了避免同周期滚屏两次的 NBA 读写问题，这里一次性判断需要滚几行：
+                    if (cursor_row == ROWS-1)      scroll_n = 2;
+                    else if (cursor_row == ROWS-2) scroll_n = 1;
+                    else                           scroll_n = 0;
+
+                    // 先按 scroll_n 一次性上移（0/1/2 行）
+                    if (scroll_n == 1) begin
+                        for (r = 0; r < ROWS-1; r = r + 1)
+                            for (c = 0; c < COLS; c = c + 1)
+                                text_buf[r][c] <= text_buf[r+1][c];
+                        for (c = 0; c < COLS; c = c + 1)
+                            text_buf[ROWS-1][c] <= 8'h20;
+                    end else if (scroll_n == 2) begin
+                        for (r = 0; r < ROWS-2; r = r + 1)
+                            for (c = 0; c < COLS; c = c + 1)
+                                text_buf[r][c] <= text_buf[r+2][c];
+                        for (c = 0; c < COLS; c = c + 1) begin
+                            text_buf[ROWS-2][c] <= 8'h20;
+                            text_buf[ROWS-1][c] <= 8'h20;
+                        end
+                    end
+
+                    row0    = cursor_row - scroll_n;
+                    row_res = row0 + 1;
+                    row_pmt = row0 + 2;
+
+                    // 写结果行（清行 + 写 out_buf）
+                    for (c = 0; c < COLS; c = c + 1)
+                        text_buf[row_res][c] <= 8'h20;
+                    for (c = 0; c < COLS && c < out_len; c = c + 1)
+                        text_buf[row_res][c] <= out_buf[c];
+
+                    // 写 prompt 行
+                    for (c = 0; c < COLS; c = c + 1)
+                        text_buf[row_pmt][c] <= 8'h20;
+                    text_buf[row_pmt][0] <= ">";
+                    text_buf[row_pmt][1] <= " ";
+
+                    cursor_row <= row_pmt[4:0];
+                    cursor_col <= PROMPT_COL;
+                end
+            end
+
+            // =========================
+            // Backspace
+            // =========================
+            else if (backspace) begin
+                if (cursor_col > min_col) begin
+                    text_buf[cursor_row][cursor_col - 1] <= 8'h20;
+                    cursor_col <= cursor_col - 1;
+                end
+                else if (cursor_col == min_col && cursor_row > 0) begin
+                    prev_first = text_buf[cursor_row-1][0];
+                    prev_min_col = (prev_first == ">") ? PROMPT_COL : 0;
+
+                    last_col = prev_min_col;
+                    for (j = 0; j < COLS; j = j + 1)
+                        if (j >= prev_min_col && text_buf[cursor_row-1][j] != 8'h20)
+                            last_col = j;
+
+                    cursor_row <= cursor_row - 1;
+                    cursor_col <= (last_col < COLS - 1) ? (last_col + 1) : (COLS - 1);
+                end
+            end
+
+            // =========================
+            // 普通可打印字符
+            // =========================
+            else if (char_valid) begin
+                if (char_ascii >= 8'h20 && char_ascii <= 8'h7e) begin
+                    text_buf[cursor_row][cursor_col] <= char_ascii;
+
+                    if (cursor_col == COLS - 1) begin
+                        if (cursor_row == ROWS - 1) begin
+                            for (r = 0; r < ROWS-1; r = r + 1)
+                                for (c = 0; c < COLS; c = c + 1)
+                                    text_buf[r][c] <= text_buf[r+1][c];
+                            for (c = 0; c < COLS; c = c + 1)
+                                text_buf[ROWS-1][c] <= 8'h20;
+                            cursor_row <= ROWS - 1;
+                        end else begin
+                            cursor_row <= cursor_row + 1;
+                        end
+                        cursor_col <= 7'd0;
+                    end else begin
+                        cursor_col <= cursor_col + 1;
+                    end
+                end
+            end
+        end
+    end
+
+    // VGA 读取：光标覆盖显示 '_'
+    always @(*) begin
+        rd_char = text_buf[rd_row][rd_col];
+        if (rd_row == cursor_row && rd_col == cursor_col && cursor_vis)
+            rd_char = 8'h5F;
+    end
+endmodule
