@@ -34,3 +34,4 @@
 <img width="2796" height="2098" alt="微信图片_20261204160149_504_16" src="https://github.com/user-attachments/assets/5384d349-efa1-4014-802c-10873fc4a6ac" />
 <img width="2796" height="2098" alt="微信图片_20261204160148_503_16" src="https://github.com/user-attachments/assets/afa5923e-16b2-4ce5-9387-5da57e143276" />
 
+如图所示，代码烧写入开发板后能够在显示屏上对简单的命令做出回应，如hello world!等
